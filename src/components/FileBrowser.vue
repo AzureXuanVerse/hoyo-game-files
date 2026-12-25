@@ -32,6 +32,7 @@ interface FileInfoPanelItem {
 }
 
 interface Props {
+  gameId: string
   sourceA: FileBrowserSource
   sourceB?: FileBrowserSource | null
 }
@@ -48,6 +49,10 @@ const emit = defineEmits<{
 const currentPath = ref<string[]>([])
 const searchQuery = ref('')
 const changeTypeFilter = ref<Exclude<ChangeType, 'unchanged'> | null>(null)
+// 全选时一次替换集合，避免为每个文件单独触发响应式更新。
+const checked = shallowRef(new Set<string>())
+const batchMode = ref(false)
+const confirming = ref(false)
 const selectedFilePath = ref<string | null>(null)
 
 const sourceA = computed(() => props.sourceA)
@@ -60,6 +65,7 @@ const error = computed(() => props.sourceA.error || props.sourceB?.error || null
 watch(
   [() => props.sourceA.version, () => props.sourceB?.version],
   () => {
+    exitBatchMode()
     currentPath.value = []
     searchQuery.value = ''
     changeTypeFilter.value = null
@@ -110,12 +116,19 @@ const browserFiles = computed<BrowserFileItem[]>(() => {
   return result.sort((a, b) => a.remoteName.localeCompare(b.remoteName))
 })
 
+const byPath = computed(() => new Map(browserFiles.value.map(file => [file.remoteName, file])))
+
 const selectedFile = computed(() => {
   const path = selectedFilePath.value
   return path ? browserFiles.value.find(file => file.remoteName === path) ?? null : null
 })
 
 watch(browserFiles, (files) => {
+  if (checked.value.size) {
+    checked.value = new Set([...checked.value].filter(path => byPath.value.has(path)))
+    if (!checked.value.size)
+      confirming.value = false
+  }
   if (!selectedFile.value)
     selectedFilePath.value = null
 
@@ -370,6 +383,72 @@ const flatResults = computed<BrowserFileItem[]>(() => {
   })
 })
 
+const directoryPrefix = computed(() => currentPath.value.length ? `${currentPath.value.join('/')}/` : '')
+const scope = computed(() => shouldUseFlatList.value
+  ? flatResults.value
+  : browserFiles.value.filter(file => file.remoteName.startsWith(directoryPrefix.value)))
+
+const groups = computed(() => {
+  const folders = new Map<string, BrowserFileItem[]>()
+  for (const file of scope.value) {
+    const rest = file.remoteName.slice(directoryPrefix.value.length)
+    const slash = rest.indexOf('/')
+    if (slash < 0)
+      continue
+    const name = rest.slice(0, slash)
+    if (!folders.has(name))
+      folders.set(name, [])
+    folders.get(name)!.push(file)
+  }
+  return folders
+})
+
+function countChecked(files: BrowserFileItem[]) {
+  if (!checked.value.size)
+    return 0
+  return files.reduce((n, file) => n + Number(checked.value.has(file.remoteName)), 0)
+}
+
+const scopeCount = computed(() => countChecked(scope.value))
+const folderSelection = computed(() => currentDirItems.value.folders.map((folder) => {
+  const files = batchMode.value ? groups.value.get(folder.name)! : []
+  const count = countChecked(files)
+  return { ...folder, files, all: count === files.length, some: count > 0 && count < files.length }
+}))
+
+const selectedBytes = computed(() => {
+  let sizeA = 0
+  let sizeB = 0
+  for (const path of checked.value) {
+    const file = byPath.value.get(path)
+    sizeA += file?.sourceA?.fileSize ?? 0
+    sizeB += file?.sourceB?.fileSize ?? 0
+  }
+  return { sizeA, sizeB }
+})
+
+function toggleFiles(files: BrowserFileItem[]) {
+  const next = new Set(checked.value)
+  const remove = files.every(file => next.has(file.remoteName))
+  for (const file of files) {
+    if (remove)
+      next.delete(file.remoteName)
+    else
+      next.add(file.remoteName)
+  }
+  checked.value = next
+}
+
+function exitBatchMode() {
+  batchMode.value = false
+  clearSelection()
+}
+
+function clearSelection() {
+  checked.value = new Set()
+  confirming.value = false
+}
+
 function getFileDownloadUrl(source: FileBrowserSource | null | undefined, file: GameFileRecord | null) {
   if (!source?.decompressedPath || !file)
     return null
@@ -442,70 +521,82 @@ const diffFileInfoPanels = computed<FileInfoPanelItem[]>(() => {
       </div>
 
       <div
-        v-if="isDiffMode && diffStats"
-        class="flex shrink-0 flex-wrap items-center gap-3 border-b border-gray-200 bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
+        v-if="diffStats || fileStats"
+        class="flex shrink-0 items-center gap-2 border-b border-gray-200 bg-white px-3 py-1.5 dark:border-gray-700 dark:bg-gray-900/50"
       >
-        <span class="text-xs text-gray-500 dark:text-gray-400">
-          {{ sourceA.version }} → {{ sourceB?.version }}
-        </span>
-        <button
-          class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors focus:outline-none"
-          :class="changeTypeFilter === 'added'
-            ? 'bg-green-500 text-white dark:bg-green-600'
-            : 'bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/30 dark:text-green-400 dark:hover:bg-green-900/50'"
-          @click="changeTypeFilter = changeTypeFilter === 'added' ? null : 'added'"
-        >
-          <LucidePlus class="h-3 w-3" />新增 {{ diffStats.added }}
-        </button>
-        <button
-          class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors focus:outline-none"
-          :class="changeTypeFilter === 'changed'
-            ? 'bg-blue-500 text-white dark:bg-blue-600'
-            : 'bg-blue-100 text-blue-700 hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50'"
-          @click="changeTypeFilter = changeTypeFilter === 'changed' ? null : 'changed'"
-        >
-          <LucideRefreshCw class="h-3 w-3" />变更 {{ diffStats.changed }}
-        </button>
-        <button
-          class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors focus:outline-none"
-          :class="changeTypeFilter === 'deleted'
-            ? 'bg-red-500 text-white dark:bg-red-600'
-            : 'bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/30 dark:text-red-400 dark:hover:bg-red-900/50'"
-          @click="changeTypeFilter = changeTypeFilter === 'deleted' ? null : 'deleted'"
-        >
-          <LucideTrash2 class="h-3 w-3" />删除 {{ diffStats.deleted }}
-        </button>
-        <div class="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">
-          <span class="text-gray-400 dark:text-gray-500">{{ formatBytes(diffStats.totalSizeA) }}</span>
-          <LucideArrowRight class="h-3 w-3 shrink-0" />
-          <span>{{ formatBytes(diffStats.totalSizeB) }}</span>
-          <span
-            class="font-medium"
-            :class="diffStats.sizeDiff > 0
-              ? 'text-green-600 dark:text-green-400'
-              : diffStats.sizeDiff < 0
-                ? 'text-red-500 dark:text-red-400'
-                : 'text-gray-400 dark:text-gray-500'"
-          >
-            {{ diffStats.sizeDiff > 0 ? '+' : diffStats.sizeDiff < 0 ? '-' : '' }}{{ formatBytes(Math.abs(diffStats.sizeDiff)) }}
+        <div v-if="diffStats" class="flex min-w-0 flex-wrap items-center gap-3">
+          <span class="text-xs text-gray-500 dark:text-gray-400">
+            {{ sourceA.version }} → {{ sourceB?.version }}
           </span>
+          <button
+            class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors focus:outline-none"
+            :class="changeTypeFilter === 'added'
+              ? 'bg-green-500 text-white dark:bg-green-600'
+              : 'bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/30 dark:text-green-400 dark:hover:bg-green-900/50'"
+            @click="changeTypeFilter = changeTypeFilter === 'added' ? null : 'added'"
+          >
+            <LucidePlus class="h-3 w-3" />新增 {{ diffStats.added }}
+          </button>
+          <button
+            class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors focus:outline-none"
+            :class="changeTypeFilter === 'changed'
+              ? 'bg-blue-500 text-white dark:bg-blue-600'
+              : 'bg-blue-100 text-blue-700 hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50'"
+            @click="changeTypeFilter = changeTypeFilter === 'changed' ? null : 'changed'"
+          >
+            <LucideRefreshCw class="h-3 w-3" />变更 {{ diffStats.changed }}
+          </button>
+          <button
+            class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors focus:outline-none"
+            :class="changeTypeFilter === 'deleted'
+              ? 'bg-red-500 text-white dark:bg-red-600'
+              : 'bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/30 dark:text-red-400 dark:hover:bg-red-900/50'"
+            @click="changeTypeFilter = changeTypeFilter === 'deleted' ? null : 'deleted'"
+          >
+            <LucideTrash2 class="h-3 w-3" />删除 {{ diffStats.deleted }}
+          </button>
+          <div class="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">
+            <span class="text-gray-400 dark:text-gray-500">{{ formatBytes(diffStats.totalSizeA) }}</span>
+            <LucideArrowRight class="h-3 w-3 shrink-0" />
+            <span>{{ formatBytes(diffStats.totalSizeB) }}</span>
+            <span
+              class="font-medium"
+              :class="diffStats.sizeDiff > 0
+                ? 'text-green-600 dark:text-green-400'
+                : diffStats.sizeDiff < 0
+                  ? 'text-red-500 dark:text-red-400'
+                  : 'text-gray-400 dark:text-gray-500'"
+            >
+              {{ diffStats.sizeDiff > 0 ? '+' : diffStats.sizeDiff < 0 ? '-' : '' }}{{ formatBytes(Math.abs(diffStats.sizeDiff)) }}
+            </span>
+          </div>
         </div>
-      </div>
 
-      <div
-        v-if="!isDiffMode && fileStats"
-        class="flex shrink-0 items-center gap-4 border-b border-gray-200 bg-white px-3 py-1.5 text-xs dark:border-gray-700 dark:bg-gray-900/50"
-      >
-        <div class="flex items-center gap-1.5">
-          <LucideFiles class="h-3.5 w-3.5 text-blue-500" />
-          <span class="text-gray-500 dark:text-gray-400">文件总数</span>
-          <span class="font-semibold text-gray-800 dark:text-gray-100">{{ fileStats.count.toLocaleString() }}</span>
+        <div
+          v-else-if="fileStats"
+          class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs"
+        >
+          <div class="flex items-center gap-1.5">
+            <LucideFiles class="h-3.5 w-3.5 text-blue-500" />
+            <span class="text-gray-500 dark:text-gray-400">文件总数</span>
+            <span class="font-semibold text-gray-800 dark:text-gray-100">{{ fileStats.count.toLocaleString() }}</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <LucideHardDrive class="h-3.5 w-3.5 text-green-500" />
+            <span class="text-gray-500 dark:text-gray-400">总大小</span>
+            <span class="font-semibold text-gray-800 dark:text-gray-100">{{ formatBytes(fileStats.totalSize) }}</span>
+          </div>
         </div>
-        <div class="flex items-center gap-1.5">
-          <LucideHardDrive class="h-3.5 w-3.5 text-green-500" />
-          <span class="text-gray-500 dark:text-gray-400">总大小</span>
-          <span class="font-semibold text-gray-800 dark:text-gray-100">{{ formatBytes(fileStats.totalSize) }}</span>
-        </div>
+        <button
+          v-if="browserFiles.length && !isLoading && !error"
+          class="ml-auto flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
+          :aria-expanded="batchMode"
+          @click="batchMode ? exitBatchMode() : batchMode = true"
+        >
+          <LucideX v-if="batchMode" class="size-3.5" />
+          <LucideDownload v-else class="size-3.5" />
+          {{ batchMode ? '退出多选' : '批量下载' }}
+        </button>
       </div>
 
       <div
@@ -531,6 +622,46 @@ const diffFileInfoPanels = computed<FileInfoPanelItem[]>(() => {
       </div>
 
       <template v-else-if="browserFiles.length">
+        <div
+          v-if="batchMode"
+          class="flex shrink-0 flex-wrap items-center gap-2 border-b border-gray-200 px-3 py-1.5 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300"
+        >
+          <label class="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              :disabled="!scope.length"
+              :checked="!!scope.length && scopeCount === scope.length"
+              :indeterminate="scopeCount > 0 && scopeCount < scope.length"
+              @change="toggleFiles(scope)"
+            >
+            {{ shouldUseFlatList ? '全选筛选结果' : '全选（含子目录）' }}
+          </label>
+          <template v-if="checked.size">
+            <span>已选 {{ checked.size }} 项 ·
+              <template v-if="isDiffMode">A {{ formatBytes(selectedBytes.sizeA) }} / B {{ formatBytes(selectedBytes.sizeB) }}</template>
+              <template v-else>{{ formatBytes(selectedBytes.sizeA) }}</template>
+            </span>
+            <button class="text-blue-500 hover:underline" @click="clearSelection()">
+              清空
+            </button>
+          </template>
+          <button
+            class="ml-auto flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1.5 text-white hover:bg-blue-700 disabled:opacity-50"
+            :disabled="!checked.size"
+            @click="confirming = true"
+          >
+            <LucideDownload class="size-3.5" />下载所选
+          </button>
+        </div>
+        <BatchDownloadModal
+          v-if="confirming"
+          :game-id="gameId"
+          :paths="checked"
+          :source-a="sourceA"
+          :source-b="sourceB"
+          @close="confirming = false"
+          @started="exitBatchMode"
+        />
         <template v-if="shouldUseFlatList">
           <div class="shrink-0 border-b border-gray-200 px-3 py-1.5 text-xs text-gray-400 dark:border-gray-700 dark:text-gray-500">
             {{ searchQuery.trim() ? '找到' : '筛选到' }} {{ flatResults.length.toLocaleString() }} 个文件
@@ -543,6 +674,7 @@ const diffFileInfoPanels = computed<FileInfoPanelItem[]>(() => {
               :class="selectedFile?.remoteName === file.remoteName ? 'bg-blue-50 dark:bg-blue-900/20' : ''"
               @click="selectFile(file)"
             >
+              <input v-if="batchMode" type="checkbox" :aria-label="file.remoteName" :checked="checked.has(file.remoteName)" @click.stop @change="toggleFiles([file])">
               <LucideFile class="h-4 w-4 shrink-0 text-gray-400" />
               <span class="min-w-0 break-all text-xs" :class="getFileColor(file.changeType)" v-html="highlightText(file.remoteName, searchQuery)" />
               <span class="ml-auto shrink-0 text-xs text-gray-400 dark:text-gray-500">{{ getFileDisplaySize(file) }}</span>
@@ -575,11 +707,20 @@ const diffFileInfoPanels = computed<FileInfoPanelItem[]>(() => {
 
           <div class="min-h-0 flex-1 overflow-y-auto">
             <div
-              v-for="folder in currentDirItems.folders"
+              v-for="folder in folderSelection"
               :key="`dir-${folder.name}`"
               class="flex cursor-pointer items-center gap-2 border-b border-gray-100 px-3 py-2 hover:bg-gray-50 dark:border-gray-800 dark:hover:bg-gray-800/60"
               @click="enterFolder(folder.name)"
             >
+              <input
+                v-if="batchMode"
+                type="checkbox"
+                :aria-label="`选择文件夹 ${folder.name}（含子目录）`"
+                :checked="folder.all"
+                :indeterminate="folder.some"
+                @click.stop
+                @change="toggleFiles(folder.files)"
+              >
               <LucideFolder class="h-4 w-4 shrink-0 text-yellow-400" />
               <span
                 class="text-sm"
@@ -620,6 +761,7 @@ const diffFileInfoPanels = computed<FileInfoPanelItem[]>(() => {
               :class="selectedFile?.remoteName === file.remoteName ? 'bg-blue-50 dark:bg-blue-900/20' : ''"
               @click="selectFile(file)"
             >
+              <input v-if="batchMode" type="checkbox" :aria-label="file.remoteName" :checked="checked.has(file.remoteName)" @click.stop @change="toggleFiles([file])">
               <LucideFile class="h-4 w-4 shrink-0 text-gray-400" />
               <div class="min-w-0 flex-1">
                 <span class="min-w-0 truncate text-sm" :class="getFileColor(file.changeType)">

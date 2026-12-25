@@ -367,6 +367,7 @@ function onBrowserLoad() {
       <FileBrowser
         v-if="diffSourceA && diffSourceB"
         :key="gameId"
+        :game-id="gameId"
         :source-a="diffSourceA"
         :source-b="diffSourceB"
         @load="onBrowserLoad"

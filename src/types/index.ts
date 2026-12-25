@@ -154,9 +154,31 @@ export type DownloadStatus
     | 'failed'
     | 'cancelled'
 
+export type BatchSource = 'chunk' | 'direct' | 'zip'
+
+export interface BatchRequest {
+  gameId: string
+  version: string
+  files: GameFileRecord[]
+  directory: FileSystemDirectoryHandle
+  preferred: BatchSource
+  overwrite: boolean
+  hasChunk: boolean
+  decompressedPath: string | null
+}
+
+export interface BatchProgress {
+  total: number
+  completed: number
+  skipped: number
+  current: string
+  failures: { path: string, reason: string }[]
+}
+
 export interface DownloadTask {
+  batch?: BatchProgress
   id: string
-  type: 'manifest-json' | 'chunk-file' | 'usm-mkv-export' | 'zip-file'
+  type: 'batch' | 'manifest-json' | 'chunk-file' | 'usm-mkv-export' | 'zip-file'
   status: DownloadStatus
   name: string
   progress: number

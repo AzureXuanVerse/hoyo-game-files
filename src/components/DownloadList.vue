@@ -110,7 +110,8 @@ const showHelp = ref(false)
                       class="rounded px-1.5 py-0.5 text-xs font-medium"
                       :class="STATUS_COLORS[task.status]"
                     >
-                      {{ task.status === 'failed' && task.error ? `下载失败：${task.error}` : STATUS_LABELS[task.status] }}
+                      <template v-if="task.status === 'failed' && task.batch && task.batch.failures.length && task.batch.failures.length < task.batch.total">部分失败</template>
+                      <template v-else>{{ task.status === 'failed' && task.error ? `下载失败：${task.error}` : STATUS_LABELS[task.status] }}</template>
                     </span>
                   </div>
 
@@ -122,6 +123,33 @@ const showHelp = ref(false)
                       class="h-full rounded-full bg-blue-500 transition-all duration-300"
                       :style="{ width: `${task.progress}%` }"
                     />
+                  </div>
+
+                  <div v-if="task.batch" class="mt-2 space-y-1 text-xs text-gray-500 dark:text-gray-400">
+                    <p class="tabular-nums">
+                      已处理 {{ task.batch.completed + task.batch.skipped + task.batch.failures.length }} / {{ task.batch.total }}
+                      · 成功 {{ task.batch.completed }} · 跳过 {{ task.batch.skipped }} · 失败 {{ task.batch.failures.length }}
+                    </p>
+                    <p v-if="task.batch.current" class="truncate" :title="task.batch.current">
+                      {{ task.batch.current }}
+                    </p>
+                    <details v-if="task.batch.failures.length">
+                      <summary class="cursor-pointer text-red-500">
+                        失败明细
+                      </summary>
+                      <ul class="max-h-36 space-y-1 overflow-y-auto pt-1 break-all">
+                        <li v-for="item in task.batch.failures" :key="item.path">
+                          {{ item.path }} · {{ item.reason }}
+                        </li>
+                      </ul>
+                    </details>
+                    <button
+                      v-if="!isActive(task.status) && task.batch.failures.length"
+                      class="text-blue-500 hover:underline"
+                      @click="download.retryBatch(task)"
+                    >
+                      重试失败文件
+                    </button>
                   </div>
                 </div>
 

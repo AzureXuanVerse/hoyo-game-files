@@ -521,6 +521,7 @@ function onBrowserLoad() {
       <FileBrowser
         v-else-if="activeTab === 'files'"
         :key="gameId"
+        :game-id="gameId"
         :source-a="currentFileSource"
         @load="onBrowserLoad"
         @toggle-audio="toggleAudioLang"

@@ -1,8 +1,9 @@
-import type { ChunkManifest, DownloadStatus, DownloadTask, GameFileRecord, ParsedFile, UsmMkvOptions } from '@/types'
+import type { BatchRequest, ChunkManifest, DownloadStatus, DownloadTask, GameFileRecord, ParsedFile, UsmMkvOptions } from '@/types'
 import type { UsmStreamSource } from '@/utils/usmRange'
 import { defineStore } from 'pinia'
-import { getUsmConfig, USM_AUDIO_LANGS } from '@/constants/games'
+import { GameList, getUsmConfig, USM_AUDIO_LANGS } from '@/constants/games'
 import { useSettings } from '@/store/settings'
+import { runBatch } from '@/utils/batch'
 import { downloadChunks } from '@/utils/chunk'
 import { fetchAndParseManifest } from '@/utils/manifest'
 import { decodeUsmToMkv } from '@/utils/usm'
@@ -40,6 +41,9 @@ function triggerDownload(filename: string, data: Blob | Uint8Array | string, mim
 export const useDownload = defineStore('download', () => {
   const tasks = ref<DownloadTask[]>([])
   const isListOpen = ref(false)
+  const batches = new Map<string, BatchRequest>()
+  // 批次串行执行，避免两个批次同时覆盖同一路径。取消后等写入流清理完成再调度下一批。
+  let batchRunning = false
   const controllers = new Map<string, AbortController>()
   const mkvExportTaskData = new Map<string, { source: UsmStreamSource, size: number | null, options: UsmMkvOptions }>()
 
@@ -62,6 +66,10 @@ export const useDownload = defineStore('download', () => {
   }
 
   function clearCompleted() {
+    for (const task of tasks.value) {
+      if (task.batch && task.status !== 'pending' && task.status !== 'downloading')
+        batches.delete(task.id)
+    }
     tasks.value = tasks.value.filter(
       t => t.status !== 'success' && t.status !== 'failed' && t.status !== 'cancelled',
     )
@@ -87,6 +95,7 @@ export const useDownload = defineStore('download', () => {
     if (!task)
       return
     if (task.status === 'pending') {
+      batches.delete(id)
       mkvExportTaskData.delete(id)
       task.status = 'cancelled'
       return
@@ -102,7 +111,7 @@ export const useDownload = defineStore('download', () => {
   function processQueue() {
     while (downloadingCount.value < MAX_CONCURRENT) {
       const exporting = tasks.value.some(t => t.type === 'usm-mkv-export' && (t.status === 'downloading' || t.status === 'merging'))
-      const pending = [...tasks.value].reverse().find(t => t.status === 'pending' && (!exporting || t.type !== 'usm-mkv-export'))
+      const pending = [...tasks.value].reverse().find(t => t.status === 'pending' && (!batchRunning || t.type !== 'batch') && (!exporting || t.type !== 'usm-mkv-export'))
       if (!pending)
         break
 
@@ -113,7 +122,18 @@ export const useDownload = defineStore('download', () => {
 
   async function executeTask(task: DownloadTask) {
     try {
-      if (task.type === 'manifest-json') {
+      if (task.type === 'batch') {
+        batchRunning = true
+        const controller = new AbortController()
+        controllers.set(task.id, controller)
+        const request = batches.get(task.id)!
+        const batch = task.batch!
+        await runBatch(request, batch, controller.signal, value => task.progress = value)
+        if (controller.signal.aborted)
+          return
+        task.status = batch.failures.length ? 'failed' : 'success'
+      }
+      else if (task.type === 'manifest-json') {
         await runManifestJsonTask(task)
       }
       else if (task.type === 'usm-mkv-export') {
@@ -131,10 +151,45 @@ export const useDownload = defineStore('download', () => {
         setTaskStatus(task.id, 'failed', e instanceof Error ? e.message : String(e))
     }
     finally {
+      if (task.batch) {
+        batchRunning = false
+        const request = batches.get(task.id)
+        if (request && task.batch.failures.length) {
+          const failed = new Set(task.batch.failures.map(item => item.path))
+          batches.set(task.id, { ...request, files: request.files.filter(file => failed.has(file.remoteName)) })
+        }
+        else {
+          batches.delete(task.id)
+        }
+      }
       controllers.delete(task.id)
       mkvExportTaskData.delete(task.id)
       processQueue()
     }
+  }
+
+  function addBatch(request: BatchRequest) {
+    const id = makeId()
+    const game = GameList.find(game => game.id === request.gameId)
+    batches.set(id, request)
+    tasks.value.unshift({
+      id,
+      type: 'batch',
+      name: `批量下载 · ${game?.name ?? request.gameId} ${request.version}`,
+      status: 'pending',
+      progress: 0,
+      batch: { total: request.files.length, completed: 0, skipped: 0, failures: [], current: '' },
+    })
+    processQueue()
+    openList()
+  }
+
+  function retryBatch(task: DownloadTask) {
+    const request = batches.get(task.id)
+    if (!request || !task.batch?.failures.length)
+      return
+    const failed = new Set(task.batch.failures.map(item => item.path))
+    addBatch({ ...request, files: request.files.filter(file => failed.has(file.remoteName)) })
   }
 
   const manifestTaskData = new Map<string, {
@@ -399,6 +454,8 @@ export const useDownload = defineStore('download', () => {
     toggleList,
     clearCompleted,
     cancelTask,
+    addBatch,
+    retryBatch,
     addManifestJsonTask,
     addChunkFileTask,
     addZipFileTask,

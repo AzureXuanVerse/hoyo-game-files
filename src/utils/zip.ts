@@ -2,8 +2,8 @@ import type { GameFileRecord, PkgFile, VersionData, ZipSource } from '@/types'
 import { configure, Reader, Uint8ArrayWriter, ZipReader } from '@zip.js/zip.js'
 import zipWasmUrl from '@zip.js/zip.js/dist/zip-module.wasm?url'
 import zipWorkerUrl from '@zip.js/zip.js/dist/zip-web-worker.js?url'
+import { getZipDir, setZipDir } from '@/utils/idb'
 import { toRequestUrl } from '@/utils/request'
-import { getZipDir, setZipDir } from './idb'
 
 /** 下载块大小：8 MiB（zip.js 默认 64 KiB 会导致串行小 Range 请求，速度极慢） */
 const READ_CHUNK_SIZE = 8 * 1024 * 1024
@@ -36,11 +36,13 @@ interface CachedDirectory {
  * 分卷数量通常很少，线性查找即可。
  */
 class VirtualHttpReader {
+  private readonly signal?: AbortSignal
   private readonly parts: Part[]
   readonly size: number
   private cachedDirectory: CachedDirectory | null = null
 
-  constructor(parts: Part[], cachedDirectory: CachedDirectory | null = null) {
+  constructor(parts: Part[], cachedDirectory: CachedDirectory | null = null, signal?: AbortSignal) {
+    this.signal = signal
     this.parts = parts
     this.size = parts.length ? parts[parts.length - 1].end : 0
     this.cachedDirectory = cachedDirectory
@@ -79,6 +81,7 @@ class VirtualHttpReader {
       const rangeEnd = partOffset + readLength - 1
 
       const response = await fetch(toRequestUrl(part.url), {
+        signal: this.signal,
         headers: {
           Range: `bytes=${rangeStart}-${rangeEnd}`,
         },
@@ -221,7 +224,7 @@ async function openZip(
 ): Promise<{ reader: ZipReader<VirtualHttpReader>, entries: Awaited<ReturnType<ZipReader<VirtualHttpReader>['getEntries']>> }> {
   const parts = await buildParts(pkgs, signal)
   const cached = await getZipDir(cacheKey)
-  const virtualReader = new VirtualHttpReader(parts, cached ?? null)
+  const virtualReader = new VirtualHttpReader(parts, cached ?? null, signal)
   const reader = new ZipReader(new ZipVirtualReader(virtualReader))
 
   try {
@@ -285,14 +288,28 @@ export async function streamZipFile(
   onChunk: (decompressed: Uint8Array, received: number, total: number) => void | Promise<void>,
   skipBytes = 0,
 ): Promise<void> {
-  const { reader, entries } = await openZip(pkgs, cacheKey, signal)
-
+  const archive = await openZipStream(pkgs, cacheKey, signal)
   try {
-    const entry = entries.find(e => e.filename === filename)
-    if (!entry)
+    await archive.stream(filename, onChunk, skipBytes)
+  }
+  finally {
+    await archive.close()
+  }
+}
+
+// 一个批次内复用中央目录，按路径查找条目。
+export async function openZipStream(pkgs: PkgFile[], cacheKey: string, signal: AbortSignal) {
+  const { reader, entries } = await openZip(pkgs, cacheKey, signal)
+  const index = new Map(entries.map(entry => [entry.filename, entry]))
+
+  async function stream(
+    filename: string,
+    onChunk: (bytes: Uint8Array, received: number, total: number) => void | Promise<void>,
+    skipBytes = 0,
+  ) {
+    const entry = index.get(filename)
+    if (!entry || entry.directory)
       throw new Error(`ZIP 中未找到文件：${filename}`)
-    if (entry.directory)
-      throw new Error(`${filename} 是目录`)
 
     const total = entry.uncompressedSize
     let received = 0
@@ -316,11 +333,10 @@ export async function streamZipFile(
       },
     })
 
-    await entry.getData(writable)
+    await entry.getData(writable, { signal })
   }
-  finally {
-    await reader.close()
-  }
+
+  return { stream, close: () => reader.close() }
 }
 
 /* -------------------------------------------------------------------------- */

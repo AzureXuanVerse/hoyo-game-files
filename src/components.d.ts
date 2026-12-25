@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    BatchDownloadModal: typeof import('./components/BatchDownloadModal.vue')['default']
     DownloadList: typeof import('./components/DownloadList.vue')['default']
     DropdownSelect: typeof import('./components/DropdownSelect.vue')['default']
     FileBrowser: typeof import('./components/FileBrowser.vue')['default']

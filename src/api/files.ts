@@ -30,8 +30,8 @@ export function useChunkInfo(gameId: ComputedRef<string>, version: ComputedRef<s
   })
 }
 
-export async function fetchChunkInfo(gameId: string, version: string): Promise<ChunkInfoResponse> {
-  const res = await fetch(`${API_BASE}/chunk/${gameId}_${version}.json`)
+export async function fetchChunkInfo(gameId: string, version: string, signal?: AbortSignal): Promise<ChunkInfoResponse> {
+  const res = await fetch(`${API_BASE}/chunk/${gameId}_${version}.json`, { signal })
   if (!res.ok)
     throw new Error(`Failed to fetch chunk info: ${res.status}`)
   const json = await res.json() as { retcode: number, data: ChunkInfoResponse }
