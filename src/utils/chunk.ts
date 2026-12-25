@@ -1,8 +1,45 @@
 import type { ParsedChunk } from '@/types'
 import { toRequestUrl } from '@/utils/request'
-import { decodeZstd } from './zstdWorker'
+import { decodeZstd } from '@/utils/zstdWorker'
 
 const CHUNK_CONCURRENCY = 4
+const RETRY_DELAYS_MS = [500, 1000, 2000]
+
+function waitForRetry(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted()
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function fetchChunk(url: string, signal: AbortSignal): Promise<Uint8Array> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    let retryable = true
+    try {
+      const res = await fetch(url, { signal })
+      if (!res.ok) {
+        retryable = res.status === 408 || res.status === 429 || res.status >= 500
+        void res.body?.cancel().catch(() => {})
+        throw new Error(`Chunk 下载失败：${res.status}`)
+      }
+      return new Uint8Array(await res.arrayBuffer())
+    }
+    catch (error) {
+      if (!retryable || signal.aborted || (error instanceof Error && error.name === 'AbortError') || attempt >= RETRY_DELAYS_MS.length)
+        throw error
+      await waitForRetry(RETRY_DELAYS_MS[attempt], signal)
+    }
+  }
+}
 
 export interface DownloadChunksOptions {
   /** 从第几个 chunk 开始消费（默认 0） */
@@ -19,6 +56,8 @@ export async function downloadChunks(
   options: DownloadChunksOptions = {},
 ): Promise<void> {
   const total = chunks.length
+  const controller = new AbortController()
+  const fetchSignal = AbortSignal.any([signal, controller.signal])
   const startIndex = options.startIndex ?? 0
   const readyChunks = new Map<number, Uint8Array>()
   const stateWaiters: Array<() => void> = []
@@ -39,7 +78,7 @@ export async function downloadChunks(
 
   function pumpFetches() {
     while (
-      !signal.aborted
+      !fetchSignal.aborted
       && !fatalError
       && nextFetchIndex < total
       && activeFetches + readyChunks.size < CHUNK_CONCURRENCY
@@ -48,18 +87,16 @@ export async function downloadChunks(
       const chunk = chunks[index]
       activeFetches++
 
-      fetch(toRequestUrl(`${chunkUrlPrefix}/${chunk.id}`), { signal })
-        .then(async (res) => {
-          if (!res.ok)
-            throw new Error(`Chunk 下载失败：${res.status}`)
-          return new Uint8Array(await res.arrayBuffer())
-        })
+      // 重试期间保留当前并发名额，避免重复调度或乱序消费。
+      fetchChunk(toRequestUrl(`${chunkUrlPrefix}/${chunk.id}`), fetchSignal)
         .then((compressed) => {
           readyChunks.set(index, compressed)
         })
         .catch((error) => {
-          if (!fatalError)
+          if (!fatalError) {
             fatalError = toError(error)
+            controller.abort()
+          }
         })
         .finally(() => {
           activeFetches--
@@ -105,37 +142,42 @@ export async function downloadChunks(
     })
   }
 
-  pumpFetches()
-
-  while (nextConsumeIndex < total) {
-    if (signal.aborted)
-      return
-    if (fatalError)
-      throw fatalError
-
-    const compressed = readyChunks.get(nextConsumeIndex)
-    if (!compressed) {
-      if (activeFetches === 0 && nextFetchIndex >= total)
-        throw new Error('Chunk 下载中断')
-
-      await waitForStateChange()
-      continue
-    }
-
-    readyChunks.delete(nextConsumeIndex)
+  try {
     pumpFetches()
 
-    let decompressed = await decodeZstd(compressed, chunks[nextConsumeIndex].uncompressedSize)
-    if (skipBytes > 0) {
-      if (skipBytes >= decompressed.length) {
-        skipBytes -= decompressed.length
-        nextConsumeIndex++
+    while (nextConsumeIndex < total) {
+      if (signal.aborted)
+        return
+      if (fatalError)
+        throw fatalError
+
+      const compressed = readyChunks.get(nextConsumeIndex)
+      if (!compressed) {
+        if (activeFetches === 0 && nextFetchIndex >= total)
+          throw new Error('Chunk 下载中断')
+
+        await waitForStateChange()
         continue
       }
-      decompressed = decompressed.slice(skipBytes)
-      skipBytes = 0
+
+      readyChunks.delete(nextConsumeIndex)
+      pumpFetches()
+
+      let decompressed = await decodeZstd(compressed, chunks[nextConsumeIndex].uncompressedSize)
+      if (skipBytes > 0) {
+        if (skipBytes >= decompressed.length) {
+          skipBytes -= decompressed.length
+          nextConsumeIndex++
+          continue
+        }
+        decompressed = decompressed.slice(skipBytes)
+        skipBytes = 0
+      }
+      await onChunk(decompressed, nextConsumeIndex, total)
+      nextConsumeIndex++
     }
-    await onChunk(decompressed, nextConsumeIndex, total)
-    nextConsumeIndex++
+  }
+  finally {
+    controller.abort()
   }
 }
